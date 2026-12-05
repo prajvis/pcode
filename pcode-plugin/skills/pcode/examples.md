@@ -5,12 +5,23 @@
 ```bash
 pcode list
 pcode web exec 'pwd && git status -sb'
-pcode web ai feature "implement the change in this repo; run tests; do not push"
+pcode web ai --prompt-file brief.md feature
 pcode web ai feature "the review comments are: …"
 pcode web exec 'git diff && git status -sb'
 ```
 
 Same chat name continues. A new name starts a new chat.
+
+## Files and scripts
+
+```bash
+pcode web exec 'bash -s' < script.sh
+pcode web put ./fix.patch /tmp/fix.patch
+pcode web exec 'git apply /tmp/fix.patch && git diff --stat'
+pcode web get build/report.txt ./report.txt
+```
+
+Do not inline files or base64 blobs into `exec`; the command is capped at 128 KiB.
 
 ## Review after the executor
 

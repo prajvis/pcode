@@ -55,11 +55,20 @@ gVisor forks, `go install ...@latest` is not supported.
 pcode add --alias web --workspace my-website --repo /home/coder/website
 pcode list
 pcode web exec 'pwd && git status -sb'
+pcode web exec 'bash -s' < script.sh          # piped stdin is forwarded
+pcode web put ./fix.patch /tmp/fix.patch      # sha256-checked copy in
+pcode web get coverage.out ./coverage.out     # sha256-checked copy out
 pcode web ai feature "implement the change; run tests; do not push"
+pcode web ai --prompt-file brief.md feature   # prompt from a file or - for stdin
 pcode web stop feature
 pcode web verify
 pcode remove web
 ```
+
+The remote command is one shell argument, and Linux caps one argument at
+128 KiB; pcode refuses longer commands with a clear error. Send scripts and
+files on stdin or with `put` instead. AI prompts are uploaded to the
+workspace as a file and never shell-quoted; empty prompts are refused.
 
 `stop` kills a remote ai run for that alias and chat name. Cancelling
 the local `pcode` process (Ctrl-C, SIGTERM, SIGHUP) also stops the

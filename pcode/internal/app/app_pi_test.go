@@ -25,7 +25,6 @@ const piOKStream = `{"type":"session","version":3,"id":"%s","cwd":"/home/coder/w
 func piApp(t *testing.T, sess *fakeSession) *App {
 	t.Helper()
 	app, _, _ := testApp(t, sess)
-	app.Cfg.PiCommand = "pi"
 	if err := app.Reg.Upsert(registry.Record{
 		Alias:     "website",
 		Workspace: "my-website",
@@ -121,9 +120,8 @@ func TestAIPiNoEventsIncomplete(t *testing.T) {
 }
 
 func TestPiCommandLine(t *testing.T) {
-	cfg := config.Config{PiCommand: "pi"}
-	got := PiCommandLine(cfg, "/home/coder/my repo", "it's -x", "fireworks/kimi", "abc")
-	want := `cd '/home/coder/my repo' && pi --mode json --session-id 'abc' --model 'fireworks/kimi' -- 'it'"'"'s -x'`
+	got := PiCommandLine("/home/coder/my repo", "w-t-1.txt", "fireworks/kimi", "abc")
+	want := `pcode_prompt="$(cat "$HOME/.pcode/prompts/w-t-1.txt")" && rm -f "$HOME/.pcode/prompts/w-t-1.txt" && cd '/home/coder/my repo' && pi --mode json --session-id 'abc' --model 'fireworks/kimi' -- "$pcode_prompt"`
 	if got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
@@ -204,7 +202,6 @@ func TestAICLIOverridePerCall(t *testing.T) {
 		},
 	}
 	app, _, stderr := testApp(t, sess) // alias "website" registered as cursor
-	app.Cfg.PiCommand = "pi"
 	ctx := context.Background()
 	if err := app.Run(ctx, []string{"website", "ai", "fix", "hi"}); err != nil {
 		t.Fatalf("cursor run: %v", err)
@@ -237,7 +234,7 @@ func TestAICLIOverridePerCall(t *testing.T) {
 }
 
 func TestPiCommandLineNoModel(t *testing.T) {
-	got := PiCommandLine(config.Config{PiCommand: "pi"}, "/r", "hi", "", "abc")
+	got := PiCommandLine("/r", "hi", "", "abc")
 	if strings.Contains(got, "--model") {
 		t.Fatalf("no --model expected without a model: %s", got)
 	}
@@ -270,7 +267,6 @@ func TestAIModelFlagAllCLIs(t *testing.T) {
 		},
 	}
 	app, _, _ := testApp(t, sess)
-	app.Cfg.PiCommand = "pi"
 	ctx := context.Background()
 	cases := []struct{ cli, model, want string }{
 		{"cursor", "gpt-5.3-codex", `--model '"'"'gpt-5.3-codex'"'"'`},

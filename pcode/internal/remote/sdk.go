@@ -222,6 +222,10 @@ func (s *sshSess) Run(ctx context.Context, command string, stdout, stderr io.Wri
 }
 
 func (s *sshSess) RunWithStdin(ctx context.Context, command string, stdin io.Reader, stdout, stderr io.Writer) error {
+	wrapped := "bash -lc " + execx.BashQuote(command)
+	if err := execx.CheckCommandSize(wrapped); err != nil {
+		return err
+	}
 	sess, err := s.ssh.NewSession()
 	if err != nil {
 		return err
@@ -230,7 +234,6 @@ func (s *sshSess) RunWithStdin(ctx context.Context, command string, stdin io.Rea
 	sess.Stdin = stdin
 	sess.Stdout = stdout
 	sess.Stderr = stderr
-	wrapped := "bash -lc " + execx.BashQuote(command)
 	errCh := make(chan error, 1)
 	go func() { errCh <- sess.Run(wrapped) }()
 	select {

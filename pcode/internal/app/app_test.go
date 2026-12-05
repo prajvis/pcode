@@ -25,6 +25,7 @@ import (
 type fakeSession struct {
 	mu        sync.Mutex
 	Commands  []string
+	Stdins    []string
 	handler   func(command string, stdout, stderr io.Writer) error
 	cancelled atomic.Bool
 }
@@ -69,10 +70,30 @@ func (s *fakeSession) Run(ctx context.Context, command string, stdout, stderr io
 }
 
 func (s *fakeSession) RunWithStdin(ctx context.Context, command string, stdin io.Reader, stdout, stderr io.Writer) error {
+	// ai runs keep stdin open as a liveness pipe; everything else sends a
+	// finite body, which the fake records.
+	if stdin != nil && !strings.Contains(command, "setsid") {
+		data, _ := io.ReadAll(stdin)
+		s.mu.Lock()
+		s.Stdins = append(s.Stdins, string(data))
+		s.mu.Unlock()
+		if isPromptUpload(command) {
+			s.mu.Lock()
+			s.Commands = append(s.Commands, command)
+			s.mu.Unlock()
+			fmt.Fprintln(stdout, len(data))
+			return nil
+		}
+		return s.Run(ctx, command, stdout, stderr)
+	}
 	if stdin != nil {
 		go func() { _, _ = io.Copy(io.Discard, stdin) }()
 	}
 	return s.Run(ctx, command, stdout, stderr)
+}
+
+func isPromptUpload(command string) bool {
+	return strings.Contains(command, "/.pcode/prompts/") && strings.Contains(command, "cat > ")
 }
 
 func (s *fakeSession) Output(ctx context.Context, command string) (string, error) {
