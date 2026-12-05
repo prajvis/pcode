@@ -18,6 +18,8 @@ const (
 	KindAdd             Kind = "add"
 	KindRemove          Kind = "remove"
 	KindExec            Kind = "exec"
+	KindPut             Kind = "put"
+	KindGet             Kind = "get"
 	KindAI              Kind = "ai"
 	KindShell           Kind = "shell"
 	KindThreads         Kind = "threads"
@@ -35,6 +37,9 @@ type Request struct {
 	Alias      string
 	Title      string
 	Prompt     string
+	PromptFile string
+	LocalPath  string
+	RemotePath string
 	Command    string
 	AddAlias   string
 	Workspace  string
@@ -87,7 +92,7 @@ func Parse(args []string) (Request, error) {
 	}
 	alias := args[0]
 	if !config.ValidAlias(alias) {
-		return Request{}, fmt.Errorf("invalid alias %q; expected pcode <alias> <exec|ai|shell|threads|logs|verify|stop>", alias)
+		return Request{}, fmt.Errorf("invalid alias %q; expected pcode <alias> <exec|put|get|ai|shell|threads|logs|verify|stop>", alias)
 	}
 	if len(args) == 1 || hasHelp(args[1:]) {
 		return Request{Kind: KindHelp, Alias: alias}, nil
@@ -98,6 +103,16 @@ func Parse(args []string) (Request, error) {
 			return Request{}, fmt.Errorf("usage: pcode %s exec <command>", alias)
 		}
 		return Request{Kind: KindExec, Alias: alias, Command: strings.Join(args[2:], " ")}, nil
+	case "put":
+		if len(args) != 4 || strings.TrimSpace(args[2]) == "" || strings.TrimSpace(args[3]) == "" {
+			return Request{}, fmt.Errorf("usage: pcode %s put <local-file|-> <remote-path>", alias)
+		}
+		return Request{Kind: KindPut, Alias: alias, LocalPath: args[2], RemotePath: args[3]}, nil
+	case "get":
+		if len(args) != 4 || strings.TrimSpace(args[2]) == "" || strings.TrimSpace(args[3]) == "" {
+			return Request{}, fmt.Errorf("usage: pcode %s get <remote-path> <local-file|->", alias)
+		}
+		return Request{Kind: KindGet, Alias: alias, RemotePath: args[2], LocalPath: args[3]}, nil
 	case "ai":
 		return parseAI(alias, args[2:])
 	case "shell":
@@ -114,23 +129,24 @@ func Parse(args []string) (Request, error) {
 		}
 		return Request{Kind: KindStop, Alias: alias, Title: args[2]}, nil
 	default:
-		return Request{}, fmt.Errorf("unknown command %q; use exec, ai, shell, threads, logs, verify, or stop", args[1])
+		return Request{}, fmt.Errorf("unknown command %q; use exec, put, get, ai, shell, threads, logs, verify, or stop", args[1])
 	}
 }
 
 // parseAI parses:
 //
 //	[--ai-cli <cli> | --ai-cli=<cli>] [--model <name> | --model=<name>] <chat-title> <prompt...>
+//	[--ai-cli <cli>] [--model <name>] --prompt-file <path|-> <chat-title>
 //
 // The flags may come in either order, before the chat title. Without --ai-cli
 // the alias' registered ai cli is used; without --model the CLI's own default
 // (preset) model is used.
 func parseAI(alias string, args []string) (Request, error) {
-	usage := fmt.Errorf("usage: pcode %s ai [--ai-cli cursor|codex|claude|pi] [--model <name>] <chat-title> <prompt>", alias)
+	usage := fmt.Errorf("usage: pcode %s ai [--ai-cli cursor|codex|claude|pi] [--model <name>] <chat-title> <prompt>  (or --prompt-file <path|-> <chat-title>)", alias)
 	req := Request{Kind: KindAI, Alias: alias}
 	for len(args) > 0 && strings.HasPrefix(args[0], "--") {
 		name, value, inline := strings.Cut(args[0], "=")
-		if name != "--ai-cli" && name != "--model" {
+		if name != "--ai-cli" && name != "--model" && name != "--prompt-file" {
 			if name == "--" {
 				args = args[1:]
 				break
@@ -158,13 +174,25 @@ func parseAI(alias string, args []string) (Request, error) {
 			req.AICLI = config.NormalizeAICLI(value)
 		case "--model":
 			req.Model = value
+		case "--prompt-file":
+			req.PromptFile = value
 		}
+	}
+	if req.PromptFile != "" {
+		if len(args) != 1 {
+			return Request{}, fmt.Errorf("pcode %s ai: with --prompt-file give only the chat title, not an inline prompt", alias)
+		}
+		req.Title = args[0]
+		return req, nil
 	}
 	if len(args) < 2 {
 		return Request{}, usage
 	}
 	req.Title = args[0]
 	req.Prompt = strings.Join(args[1:], " ")
+	if strings.TrimSpace(req.Prompt) == "" {
+		return Request{}, fmt.Errorf("pcode %s ai: the prompt is empty; nothing was sent", alias)
+	}
 	return req, nil
 }
 

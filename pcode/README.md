@@ -50,8 +50,11 @@ pcode remove <alias>
 pcode create --templates
 pcode create --show-template <name>
 pcode create --alias … --workspace … --template … --parameter 'Name=value'
-pcode <alias> exec '<cmd>'
+pcode <alias> exec '<cmd>'                     # piped stdin is forwarded
+pcode <alias> put <local|-> <remote-path>       # sha256-checked
+pcode <alias> get <remote-path> <local|->       # sha256-checked
 pcode <alias> ai <chat-name> '<prompt>'
+pcode <alias> ai --prompt-file <path|-> <chat-name>
 pcode <alias> ai --ai-cli pi <chat-name> '<prompt>'   # one-off backend override
 pcode <alias> ai --model <name> <chat-name> '<prompt>'  # one-off model (needs user approval)
 pcode <alias> stop <chat-name>
@@ -93,8 +96,7 @@ Pi must be installed in the workspace (`curl -fsSL https://pi.dev/install.sh | s
 with a provider credential, e.g. a `FIREWORKS_API_KEY` Coder user secret.
 The preset model is the workspace's `~/.pi/agent/settings.json`
 (`defaultProvider`, `defaultModel`); `pcode <alias> ai --model <name>` overrides it
-for one call. `CODER_AI_PI_COMMAND` overrides the binary
-(default `pi`). Pi does not ask before tool calls, so
+for one call. pcode runs the `pi` on the workspace PATH. Pi does not ask before tool calls, so
 run it only in workspaces you are fine letting it change.
 
 Registry path resolution is documented in the top-level README and in

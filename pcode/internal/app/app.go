@@ -29,6 +29,8 @@ type App struct {
 	Client  remote.Client
 	Stdout  io.Writer
 	Stderr  io.Writer
+	// Stdin overrides os.Stdin (tests). See in().
+	Stdin   io.Reader
 	Version string
 	Dial    func(ctx context.Context, workspace string) (remote.Session, error)
 }
@@ -76,6 +78,10 @@ func (a *App) Run(ctx context.Context, args []string) error {
 		return a.create(ctx, req)
 	case parse.KindExec:
 		return a.exec(ctx, req)
+	case parse.KindPut:
+		return a.put(ctx, req)
+	case parse.KindGet:
+		return a.get(ctx, req)
 	case parse.KindAI:
 		return a.ai(ctx, req)
 	case parse.KindShell:
@@ -106,8 +112,11 @@ USAGE
   pcode remove <alias>
   pcode create --help
   pcode version
-  pcode <alias> exec <command>
+  pcode <alias> exec <command>                 (stdin is forwarded)
+  pcode <alias> put <local|-> <remote-path>
+  pcode <alias> get <remote-path> <local|->
   pcode <alias> ai [--ai-cli <cli>] [--model <name>] <chat-title> <prompt>
+  pcode <alias> ai [--ai-cli <cli>] [--model <name>] --prompt-file <path|-> <chat-title>
   pcode <alias> threads
   pcode <alias> verify
   pcode <alias> logs
@@ -128,6 +137,17 @@ COMMANDS
             the user. Do not use this unless they asked to create a workspace.
   version   Print the pcode version. Also: pcode --version
   exec      Run a command after cd'ing into the alias repo. Also: pcode <alias> x
+            Piped stdin is forwarded (a terminal or /dev/null is not):
+              pcode web exec 'bash -s' < script.sh
+              pcode web exec 'cat > notes.md' < notes.md
+            The command is one shell argument in the workspace; Linux caps
+            that at 128 KiB, so pipe long scripts instead of inlining them.
+  put       Copy a local file (or stdin with -) into the workspace. A
+            relative remote path is relative to the alias repo. Parent
+            dirs are created; the file is checked with sha256 and only
+            then moved into place.
+  get       Copy a workspace file to a local path (or stdout with -),
+            checked against the workspace's sha256.
   ai        Send a prompt to the alias AI CLI (cursor agent by default).
             --ai-cli cursor|codex|claude|pi overrides the alias' cli for this
             call only; omit it to use the alias default.
@@ -135,6 +155,10 @@ COMMANDS
             the CLI unchanged, so use that CLI's names (cursor: gpt-5.3-codex,
             pi: fireworks/accounts/fireworks/models/<id>). Omit it to use the
             preset model (the CLI's configured default).
+            --prompt-file <path|-> reads the prompt from a file or stdin
+            instead of the command line. Empty prompts are rejected.
+            The prompt is uploaded to the workspace as a file, never
+            shell-quoted; it must stay under 128 KiB (one CLI argument).
             AGENTS: do not switch away from the preset model on your own.
             Ask the user and get their approval for the specific model
             before passing --model.
@@ -178,7 +202,10 @@ AUTH
 EXAMPLES
   pcode list
   pcode web exec 'pwd && git status -sb'
+  pcode web put ./fix.patch /tmp/fix.patch && pcode web exec 'git apply /tmp/fix.patch'
+  pcode web get coverage.out ./coverage.out
   pcode web ai review "summarize the latest diff"
+  pcode web ai --prompt-file brief.md feature
   pcode web ai review "now fix the comments you just found"
   pcode web ai --ai-cli pi review "second opinion on the same diff"
   pcode web ai --ai-cli pi --model fireworks/accounts/fireworks/models/kimi-k3 review "..."   (only after the user approved that model)
@@ -238,7 +265,7 @@ func (a *App) exec(ctx context.Context, req parse.Request) error {
 	}
 	defer sess.Close()
 	cmd := "cd " + execx.BashQuote(rec.Repo) + " && " + req.Command
-	return sess.Run(ctx, cmd, a.out(), a.err())
+	return sess.RunWithStdin(ctx, cmd, a.in(), a.out(), a.err())
 }
 
 func (a *App) shell(ctx context.Context, req parse.Request) error {
@@ -301,6 +328,10 @@ func (a *App) ai(ctx context.Context, req parse.Request) error {
 	if err != nil {
 		return err
 	}
+	prompt, err := a.loadPrompt(req)
+	if err != nil {
+		return err
+	}
 	sess, err := a.dial(ctx, rec.Workspace)
 	if err != nil {
 		return err
@@ -328,16 +359,25 @@ func (a *App) ai(ctx context.Context, req parse.Request) error {
 		return err
 	}
 
+	// The prompt travels as a file, not as shell-quoted text on the command
+	// line (which tripled every quote and hit the 128 KiB argument limit).
+	promptName, err := a.uploadPrompt(ctx, sess, rec.Alias, title, prompt)
+	if err != nil {
+		return err
+	}
+
 	switch cli {
 	case "cursor":
 		if resume == "" {
 			fmt.Fprintf(a.err(), "creating cursor chat %s…\n", title)
 			out, err := sess.Output(ctx, "cd "+execx.BashQuote(rec.Repo)+" && unset CURSOR_AGENT_OUTPUT_FORMAT CURSOR_OUTPUT_FORMAT && "+a.Cfg.CursorCommand+" create-chat")
 			if err != nil {
+				a.cleanupPrompt(sess, promptName)
 				return fmt.Errorf("create cursor chat: %w", err)
 			}
 			id, ok := ExtractUUID(out)
 			if !ok {
+				a.cleanupPrompt(sess, promptName)
 				return fmt.Errorf("create cursor chat: no chat id in output: %s", strings.TrimSpace(out))
 			}
 			resume = id
@@ -346,12 +386,12 @@ func (a *App) ai(ctx context.Context, req parse.Request) error {
 			}
 		}
 		fmt.Fprintf(a.err(), "sending prompt…\n")
-		if err := a.runCursor(ctx, sess, rec, req.Prompt, req.Model, resume, title); err != nil {
+		if err := a.runCursor(ctx, sess, rec, promptName, req.Model, resume, title); err != nil {
 			return err
 		}
 		return a.Threads.Write(rec.Alias, title, cli, rec.Workspace, rec.Repo, resume)
 	case "codex":
-		threadID, err := a.runCodex(ctx, sess, rec, req.Prompt, req.Model, resume, title)
+		threadID, err := a.runCodex(ctx, sess, rec, promptName, req.Model, resume, title)
 		if err != nil {
 			return err
 		}
@@ -377,19 +417,20 @@ func (a *App) ai(ctx context.Context, req parse.Request) error {
 			}
 		}
 		fmt.Fprintf(a.err(), "sending prompt…\n")
-		if err := a.runPi(ctx, sess, rec, req.Prompt, req.Model, resume, title); err != nil {
+		if err := a.runPi(ctx, sess, rec, promptName, req.Model, resume, title); err != nil {
 			return err
 		}
 		return a.Threads.Write(rec.Alias, title, cli, rec.Workspace, rec.Repo, resume)
 	case "claude":
-		cmd := "cd " + execx.BashQuote(rec.Repo) + " && " + a.Cfg.ClaudeCommand + ModelFlag(req.Model) + " " + execx.BashQuote(req.Prompt)
+		cmd := execx.PromptPrelude(promptName) + "cd " + execx.BashQuote(rec.Repo) + " && " + a.Cfg.ClaudeCommand + ModelFlag(req.Model) + " " + execx.PromptArg
 		return a.runPlain(ctx, sess, rec.Alias, title, cmd)
 	default:
+		a.cleanupPrompt(sess, promptName)
 		return fmt.Errorf("unsupported ai cli %q (cursor, codex, claude, pi)", cli)
 	}
 }
 
-func (a *App) runCursor(ctx context.Context, sess remote.Session, rec registry.Record, prompt, model, resume, title string) error {
+func (a *App) runCursor(ctx context.Context, sess remote.Session, rec registry.Record, promptName, model, resume, title string) error {
 	flags := "-p"
 	if a.Cfg.CursorStream {
 		flags += " --output-format stream-json --stream-partial-output"
@@ -400,11 +441,11 @@ func (a *App) runCursor(ctx context.Context, sess remote.Session, rec registry.R
 		flags += " --force"
 	}
 	flags += ModelFlag(model)
-	inner := "cd " + execx.BashQuote(rec.Repo) + " && unset CURSOR_AGENT_OUTPUT_FORMAT CURSOR_OUTPUT_FORMAT && " + a.Cfg.CursorCommand + " " + flags
+	inner := execx.PromptPrelude(promptName) + "cd " + execx.BashQuote(rec.Repo) + " && unset CURSOR_AGENT_OUTPUT_FORMAT CURSOR_OUTPUT_FORMAT && " + a.Cfg.CursorCommand + " " + flags
 	if resume != "" {
 		inner += " --resume " + execx.BashQuote(resume)
 	}
-	inner += " " + execx.BashQuote(prompt)
+	inner += " " + execx.PromptArg
 	cmd := execx.WrapScript(rec.Alias, title, inner)
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -487,15 +528,17 @@ func ModelFlag(model string) string {
 	return " --model " + execx.BashQuote(model)
 }
 
-// PiCommandLine builds the remote shell command for one Pi run.
-func PiCommandLine(cfg config.Config, repo, prompt, model, sessionID string) string {
-	inner := "cd " + execx.BashQuote(repo) + " && " + cfg.PiCommand + " --mode json --session-id " + execx.BashQuote(sessionID)
+// PiCommandLine builds the remote shell command for one Pi run. It runs the
+// `pi` found on the workspace PATH and reads the prompt from the uploaded
+// prompt file promptName (see execx.PromptPrelude).
+func PiCommandLine(repo, promptName, model, sessionID string) string {
+	inner := execx.PromptPrelude(promptName) + "cd " + execx.BashQuote(repo) + " && pi --mode json --session-id " + execx.BashQuote(sessionID)
 	inner += ModelFlag(model)
-	return inner + " -- " + execx.BashQuote(prompt)
+	return inner + " -- " + execx.PromptArg
 }
 
-func (a *App) runPi(ctx context.Context, sess remote.Session, rec registry.Record, prompt, model, sessionID, title string) error {
-	cmd := execx.WrapScript(rec.Alias, title, PiCommandLine(a.Cfg, rec.Repo, prompt, model, sessionID))
+func (a *App) runPi(ctx context.Context, sess remote.Session, rec registry.Record, promptName, model, sessionID, title string) error {
+	cmd := execx.WrapScript(rec.Alias, title, PiCommandLine(rec.Repo, promptName, model, sessionID))
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -566,17 +609,17 @@ func (a *App) runPi(ctx context.Context, sess remote.Session, rec registry.Recor
 	return fmt.Errorf("%w: no agent_settled event", render.ErrIncomplete)
 }
 
-func (a *App) runCodex(ctx context.Context, sess remote.Session, rec registry.Record, prompt, model, resume, title string) (string, error) {
+func (a *App) runCodex(ctx context.Context, sess remote.Session, rec registry.Record, promptName, model, resume, title string) (string, error) {
 	flags := "--json"
 	if a.Cfg.CodexForce {
 		flags += " --dangerously-bypass-approvals-and-sandbox"
 	}
 	flags += ModelFlag(model)
-	inner := "cd " + execx.BashQuote(rec.Repo) + " && " + a.Cfg.CodexCommand + " exec " + flags
+	inner := execx.PromptPrelude(promptName) + "cd " + execx.BashQuote(rec.Repo) + " && " + a.Cfg.CodexCommand + " exec " + flags
 	if resume != "" {
 		inner += " resume " + execx.BashQuote(resume)
 	}
-	inner += " " + execx.BashQuote(prompt)
+	inner += " " + execx.PromptArg
 	cmd := execx.WrapScript(rec.Alias, title, inner)
 
 	runCtx, cancel := context.WithCancel(ctx)
