@@ -274,3 +274,15 @@ func (s *sshSess) Shell(ctx context.Context) error {
 		return err
 	}
 }
+
+// PoolStatus resolves names without starting a stopped workspace.
+func (c *SDKClient) PoolStatus(ctx context.Context, workspace string) (string, string, error) {
+	ws, err := c.api.ResolveWorkspace(ctx, workspace)
+	if err != nil {
+		return "", "", err
+	}
+	if ws.Name != workspace {
+		return "", "", fmt.Errorf("unexpected workspace name")
+	}
+	return ws.ID.String(), string(ws.LatestBuild.Status), nil
+}

@@ -29,15 +29,10 @@ STEPS
   3. Agree on:
        --alias        short local name (web)
        --workspace    Coder workspace name (my-website)
-       git URL, clone directory, git email, git username
-       any other required params the template printed
-  4. pcode create --alias <alias> --workspace <name> --template <template> \
-       --repo /home/coder/<Directory Name> \
-       --parameter 'Git Repo=<url>' \
-       --parameter 'Directory Name=<dir>' \
-       --parameter 'Git Email=<email>' \
-       --parameter 'Git Username=<user>' \
-       [--parameter 'Name=value']...
+       required parameters printed by the template
+  4. pcode create --alias <alias> --workspace <name> --template <template>
+       Supply --parameter 'Name=value' for required fields or requested overrides.
+       Leave optional Git fields blank for a general-purpose worker.
   5. pcode <alias> verify
 
 COMMANDS
@@ -49,7 +44,7 @@ COMMANDS
              [--parameter 'Name=value']...
 
 --repo is the path inside the workspace. If omitted and the template has
-Directory Name, pcode uses /home/coder/<Directory Name>.
+Directory Name, pcode uses /home/coder/<Directory Name>. Otherwise it uses /home/coder.
 
 Use the template the user chose from --templates. Required params depend
 on that template; --show-template lists them. Common git templates need
@@ -184,7 +179,7 @@ func (a *App) create(ctx context.Context, req parse.Request) error {
 		}
 	}
 	if repo == "" {
-		return fmt.Errorf("pcode create: --repo is required (or pass --parameter 'Directory Name=...')")
+		repo = "/home/coder"
 	}
 	fmt.Fprintf(a.err(), "creating workspace %s from template %s…\n", req.Workspace, req.Template)
 	if err := client.CreateWorkspace(ctx, remote.CreateSpec{

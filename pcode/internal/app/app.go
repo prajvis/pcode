@@ -46,6 +46,12 @@ func New(cfg config.Config) *App {
 }
 
 func (a *App) Run(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "repo" && (len(args) == 1 || args[1] == "add" || args[1] == "list" || args[1] == "show" || args[1] == "remove" || args[1] == "--help") {
+		return a.repo(args[1:])
+	}
+	if len(args) > 0 && args[0] == "pool" {
+		return a.pool(ctx, args[1:])
+	}
 	req, err := parse.Parse(args)
 	if err != nil {
 		return err
@@ -108,6 +114,8 @@ or raw coder ssh.
 
 USAGE
   pcode list
+  pcode repo --help
+  pcode pool --help
   pcode add --alias <alias> --workspace <workspace> --repo <repo> [--ai-cli cursor]
   pcode remove <alias>
   pcode create --help
@@ -201,6 +209,8 @@ AUTH
 
 EXAMPLES
   pcode list
+  pcode repo --help
+  pcode pool --help
   pcode web exec 'pwd && git status -sb'
   pcode web put ./fix.patch /tmp/fix.patch && pcode web exec 'git apply /tmp/fix.patch'
   pcode web get coverage.out ./coverage.out
@@ -316,6 +326,9 @@ func (a *App) verify(ctx context.Context, req parse.Request) error {
 	}
 	defer sess.Close()
 	cmd := "cd " + execx.BashQuote(rec.Repo) + " && pwd && git rev-parse --show-toplevel && git status -sb"
+	if rec.Repo == "/home/coder" {
+		cmd = "cd /home/coder && pwd"
+	}
 	if err := sess.Run(ctx, cmd, a.out(), a.err()); err != nil {
 		return err
 	}

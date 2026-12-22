@@ -102,6 +102,143 @@ web	my-website	/home/coder/website	cursor
 home	alice/home-lab	/home/coder/home	cursor
 ```
 
+## Shared workspace pool
+
+For trusted cooperating agents using **one** Coder account and one shared
+registry path. Use the same Unix identity on a filesystem with cross-client
+`flock` and atomic rename. Separate local registries cannot coordinate.
+Membership is explicit. There is no naming convention or worker count limit.
+Register a Coder workspace by name, or use an existing pcode alias rooted at
+`/home/coder`. For a new bare name the command also creates a matching alias.
+Registration pins the workspace ID; replacing a workspace requires unregistering
+and registering again. Ordinary aliases never opt in automatically.
+
+```sh
+pcode pool register --workspace work-1 --capacity 3
+pcode pool list
+```
+
+`pcode pool unregister --workspace work-1` removes an idle worker from the
+pool without deleting its alias, workspace, or files. Before switching from
+the original 0.2.0 build, release all leases, update every client and register
+workers explicitly. Use `pcode-install --force --release 0.2.0` for this rebuild.
+
+Provisioning is separate. With a repo-free template, `pcode create` defaults
+to `/home/coder` when neither `--repo` nor a Directory Name parameter is
+supplied. Verification there checks the directory, not Git. Workspaces need
+Bash, flock, Git, persistent home storage and noninteractive SSH access to approved
+remotes. Register each verified origin once through the CLI. Never edit the registry directly.
+
+```sh
+pcode repo add console git@example.org:team/console.git
+pcode repo list
+pcode repo show console
+```
+
+Repeating an identical add is safe. `pcode repo remove console` forgets an idle
+mapping without deleting clones. Use a fresh slug for a different origin because
+cached clones with mismatched origins are never repointed.
+
+Use canonical SSH URLs, one slug per repo. No clusters repositories. Slugs
+are lowercase letters, digits, `_` or `-`, starting alphanumeric, max 63.
+Don't remap aliases or origins while leased. The CLI won't prevent unrelated
+manual execs or different URLs reaching the same repository.
+
+```sh
+# Caller shell; keep the private file across calls. Never enable xtrace.
+umask 077
+pcode pool list
+d=$(mktemp -d) || exit 1
+lease_file=$d/token
+pcode pool acquire --repo console --task fix-menu --token-file "$lease_file" || exit 1
+pcode pool heartbeat --token-file "$lease_file" --task fix-menu
+# Run pcode <Alias> exec 'cd <Path> && ...' and push HEAD to the returned Branch.
+pcode pool release --token-file "$lease_file" --task fix-menu && rm -- "$lease_file"
+```
+
+Every new lease records `ConversationID`. Prajvis sets `CONVERSATION_ID` in
+its sandbox. A nonempty environment value always wins over `--conversation-id`,
+even if invalid. Outside Prajvis, if the variable is empty or absent, pass a
+stable ID such as `--conversation-id client:42` on acquire, add, heartbeat,
+release and recover. Use 1–256 ASCII characters starting with a letter or digit,
+then letters, digits or `_.:@/-`. List and registry commands need no ID.
+The ID is visible in `pool list`; it is not a secret or authentication. This
+is a cooperative guard, not a security boundary against a caller controlling
+the environment. Keep the token private. A different conversation cannot add,
+heartbeat or release even with the token. Only the owner can confirm recovery
+for a bound lease; older unbound leases require the checked recovery flow.
+Conversation deletion does not automatically release a lease.
+
+`pool list` reports Capacity, Tasks and Worktrees per worker, leases keyed by
+task and the waiting queue. Each task occupies one slot including during setup,
+release and recovery. The default is three tasks per worker, including existing
+members without an explicit setting. Repeat registration with `--capacity 1`
+for exclusive use. Limits cannot drop below current usage. All clients sharing
+a registry must upgrade together before sharing workers.
+
+Acquire keeps the entire task on one worker. Among workers with capacity it
+minimizes overlapping repositories first, then worktrees, then tasks. More
+cached origins, running status and registration order break ties. For two empty
+workers, A (console, pi-claw, agent-engine) goes on one; B (agent-engine,
+pi-claw) and C (console) share the other. D (console, pi-claw) can overlap A.
+`pool add` stays on the original worker. Branches, paths, lease tokens and cleanup
+are per task. Pool Git operations lock one shared clone at a time. Processes,
+ports, Docker and home directories are shared; use task-specific names.
+
+If full, acquire waits FIFO for up to ten minutes (`--wait 30m` to change,
+`--wait 0` to fail immediately). Keep that client running. Cancelling removes
+the request; dead waiters are skipped when the queue advances. Active leases
+never expire. For a break, keep the private token file in durable caller storage,
+do not release, then look up your task in `pool list` and heartbeat with the
+original token to continue on the same worker and worktrees. A paused task
+still counts against capacity. Release only when done.
+
+Only dialing the selected slot can start a stopped workspace. The pool keeps
+`~/repos/<repo>` and adds a unique `~/wt/` worktree from freshly fetched
+remote HEAD (for example `main` or `master`). On acquire or add, use
+`--base console=release/stable` to select a branch for one requested repo;
+repeat for other repos. Release checks the same override, or the current remote
+default if none was given. A clean cache on the selected branch fast-forwards
+when possible. Dirty or divergent caches and other branches stay untouched.
+There is no background pull or automatic rebase of active worktrees. Only acquire without --token-file prints
+the token. Heartbeat and release also accept `--token`, but environment input
+avoids exposing the token in process arguments. State stores only a hash.
+
+Repeat `--repo` on acquire for a cross-repo task. Use `add` with the same token to attach another repo later. The first repo stays in the top-level fields for compatibility. Use `Worktrees` for all paths and branches. Keep the original token file: `add` returns the updated lease without the token.
+
+```sh
+umask 077
+d=$(mktemp -d) || exit 1
+lease_file=$d/token
+pcode pool acquire --task auth-change --repo console --repo main --token-file "$lease_file" || exit 1
+pcode pool add --token-file "$lease_file" --task auth-change --repo pi-claw
+pcode pool list
+```
+
+Stop writers in all worktrees before release. Each repository gets a separate branch. Cleanup preflights all trees before removing any. A failed setup or add keeps the slot reserved for inspection. Use one CLI version across all pool clients; older binaries do not understand multi-repo leases. It verifies workspace identity, clone, branch,
+clean status (even ignored files), and HEAD published at the task branch tip
+or reachable from the selected upstream branch. Release removes the worktree without force,
+retains the local branch and clone, and does not stop the workspace.
+
+**Build artifacts:** release is strict by default. Add `--clean node_modules,dist`
+only if those root directories are disposable in **every** repo on the task.
+Allowed names: `node_modules`, `dist`, `build`, `coverage`. No arbitrary paths.
+Only ignored directories with no tracked content qualify. Root symlinks, mounts,
+nested `.git`, special files and common credential names block cleanup. This
+cannot identify every secret or user file: inspect before opting in. Requires
+Linux mountinfo on the worker for artifact cleanup. Stop all writers first.
+
+**Recovery:** run `pcode pool recover --task fix-menu` for a read-only lease
+preview. There is no automatic expiry. For a lost token or interrupted setup or
+release, verify the owner and all writers have stopped, inspect the returned
+paths and preserve any work. Only then repeat with `--confirm <fingerprint>
+--writers-stopped` using the preview fingerprint. This is an operator assertion,
+not process detection. It requires 15 minutes without a heartbeat, an unchanged
+lease and the enrolled workspace identity. All pool clients must use this build.
+Recovery applies normal publication and cleanliness checks, never cleans artifacts,
+and tolerates never-created checkouts during setup. Failures keep the reservation.
+Never edit the state or remove lock files.
+
 ## Building from source
 
 Go 1.26.5 (see pcode/go.mod).
