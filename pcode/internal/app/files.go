@@ -112,7 +112,7 @@ func sha256Hex(r io.Reader) (string, int64, error) {
 // remote path is relative to the alias repo. The file is written to a temp
 // name, checked with sha256, then moved into place.
 func (a *App) put(ctx context.Context, req parse.Request) error {
-	rec, err := a.Reg.Get(req.Alias)
+	rec, err := a.lookup(req.Alias)
 	if err != nil {
 		return err
 	}
@@ -178,7 +178,7 @@ func GetCatCommand(repo, remotePath string) string {
 // it against the workspace's sha256. A local file is only replaced when the
 // copy matches.
 func (a *App) get(ctx context.Context, req parse.Request) error {
-	rec, err := a.Reg.Get(req.Alias)
+	rec, err := a.lookup(req.Alias)
 	if err != nil {
 		return err
 	}

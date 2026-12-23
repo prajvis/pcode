@@ -26,8 +26,13 @@ func (s *poolState) view(w slot) workerView {
 	}
 	for _, l := range s.Active {
 		if l.ID == w.ID || w.Alias == l.Alias || w.Workspace == l.Workspace {
-			v.Tasks++
-			v.Worktrees += len(l.trees())
+			n := len(l.trees())
+			if l.Managed {
+				v.Tasks += n
+			} else {
+				v.Tasks++
+			}
+			v.Worktrees += n
 		}
 	}
 	return v
@@ -35,21 +40,49 @@ func (s *poolState) view(w slot) workerView {
 
 // Minimize distinct overlapping origins first, then live work. Cache hints
 // break ties only; poolGit always verifies the clone and fetches the branch.
+func (s *poolState) maxCapacity(slots []slot) int {
+	max := 0
+	for _, w := range slots {
+		if !s.enrolled(w) || (w.Status != "running" && w.Status != "stopped") || infraWorkspace(w.Workspace) {
+			continue
+		}
+		cap := s.Capacity[w.ID]
+		if cap == 0 {
+			cap = 3
+		}
+		if cap > max {
+			max = cap
+		}
+	}
+	return max
+}
+
 func (s *poolState) reserve(slots []slot, l lease) (lease, error) {
 	if _, ok := s.Active[l.Task]; ok {
 		return lease{}, fmt.Errorf("task already leased: %s", l.Task)
 	}
+	need := 1
+	if l.Managed {
+		need = len(l.trees())
+		if need < 1 {
+			need = 1
+		}
+		if need > s.maxCapacity(slots) {
+			return lease{}, fmt.Errorf("impossible pool group")
+		}
+	}
 	var best []int
 	for _, w := range slots {
-		if !s.enrolled(w) || (w.Status != "running" && w.Status != "stopped") {
+		if !s.enrolled(w) || (w.Status != "running" && w.Status != "stopped") || infraWorkspace(w.Workspace) {
 			continue
 		}
 		v := s.view(w)
-		if v.Tasks >= v.Capacity {
+		if v.Tasks+need > v.Capacity {
 			continue
 		}
 		starting := false
 		used := map[string]bool{}
+		affinity := 1
 		for _, other := range s.Active {
 			if other.ID == w.ID {
 				if other.Phase == "preparing" {
@@ -57,6 +90,9 @@ func (s *poolState) reserve(slots []slot, l lease) (lease, error) {
 				}
 				for _, t := range other.trees() {
 					used[t.Origin] = true
+				}
+				if l.Managed && other.ConversationID == l.ConversationID {
+					affinity = 0
 				}
 			}
 		}
@@ -77,6 +113,9 @@ func (s *poolState) reserve(slots []slot, l lease) (lease, error) {
 			cold = 1
 		}
 		score := []int{overlap, v.Worktrees, v.Tasks, -warm, cold}
+		if l.Managed {
+			score = []int{affinity, overlap, v.Worktrees, v.Tasks, -warm, cold}
+		}
 		if best == nil || slices.Compare(score, best) < 0 {
 			best = score
 			l.Alias, l.Workspace, l.ID = w.Alias, w.Workspace, w.ID

@@ -5,15 +5,20 @@ package app
 import (
 	"context"
 	"fmt"
-	"io"
+	"strings"
 
 	"github.com/prajvis/pcode/pcode/internal/execx"
 )
 
 func (a *App) poolGit(ctx context.Context, l lease, release bool) error {
+	_, err := a.poolGitPins(ctx, l, release)
+	return err
+}
+
+func (a *App) poolGitPins(ctx context.Context, l lease, release bool) (map[string]string, error) {
 	sess, err := a.dial(ctx, l.Workspace)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer sess.Close()
 	actions := []string{"acquire"}
@@ -21,14 +26,31 @@ func (a *App) poolGit(ctx context.Context, l lease, release bool) error {
 	if release {
 		actions = []string{"check", "release"}
 	}
+	pins := map[string]string{}
+	for _, tree := range l.trees() {
+		if tree.Pin != "" {
+			pins[tree.Origin] = tree.Pin
+		}
+	}
 	for _, action := range actions {
 		for _, tree := range l.trees() {
-			if err := sess.Run(ctx, gitCommand(tree, action, l.clean, l.recovering), io.Discard, a.err()); err != nil {
-				return fmt.Errorf("%s %s: %w", action, tree.Repo, err)
+			if tree.Pin == "" {
+				tree.Pin = pins[tree.Origin]
+			}
+			var outBuf strings.Builder
+			if err := sess.Run(ctx, gitCommand(tree, action, l.clean, l.recovering), &outBuf, a.err()); err != nil {
+				return pins, fmt.Errorf("%s %s: %w", action, tree.Repo, err)
+			}
+			if action == "acquire" && l.Managed {
+				sha := strings.TrimSpace(outBuf.String())
+				if !validPin(sha) || tree.Pin != "" && sha != tree.Pin {
+					return pins, fmt.Errorf("invalid checkout HEAD for %s", tree.Repo)
+				}
+				pins[tree.Origin] = sha
 			}
 		}
 	}
-	return nil
+	return pins, nil
 }
 
 func poolCommand(l checkout, action string) string {
@@ -36,7 +58,7 @@ func poolCommand(l checkout, action string) string {
 }
 func gitCommand(l checkout, action, clean string, preparing bool) string {
 	cmd := "bash -c " + execx.BashQuote(poolScript) + " pool"
-	for _, arg := range []string{action, l.Repo, l.Origin, l.Path, l.Branch, l.Base, clean, fmt.Sprint(preparing)} {
+	for _, arg := range []string{action, l.Repo, l.Origin, l.Path, l.Branch, l.Base, clean, fmt.Sprint(preparing), l.Pin} {
 		cmd += " " + execx.BashQuote(arg)
 	}
 	return cmd
@@ -52,6 +74,7 @@ branch=$5
 ref=$6
 clean=$7
 preparing=$8
+pin=$9
 fail() { echo "$*" >&2; exit 1; }
 # Serialize cache and worktree metadata changes, not task execution. Hold
 # only one lock at a time regardless of multi-repository request order.
@@ -83,6 +106,9 @@ if test "$preparing" = true && test ! -e "$tree"; then
   if git show-ref --verify --quiet "refs/heads/$branch"; then :
   elif test "$?" = 1; then exit 0; else fail 'cannot inspect branch'; fi
 fi
+if test -n "$pin"; then
+  [[ "$pin" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || fail 'invalid pin'
+fi
 if test -z "$ref"; then
   ref=$(git ls-remote --symref origin HEAD | awk '$1=="ref:" && $2 ~ /^refs\/heads\// && $3=="HEAD" {print substr($2,12)}')
 fi
@@ -90,18 +116,24 @@ test -n "$ref" && git check-ref-format "refs/heads/$ref" || fail 'no valid defau
 if test "$1" = acquire; then
   git fetch --no-tags origin "+refs/heads/$ref:refs/remotes/origin/$ref"
   tip=$(git rev-parse --verify "refs/remotes/origin/$ref^{commit}")
+  if test -n "$pin"; then
+    git cat-file -e "$pin^{commit}" 2>/dev/null || git fetch --no-tags origin "$pin"
+    git cat-file -e "$pin^{commit}" || fail 'pinned commit unavailable'
+    tip=$pin
+  fi
   # Only advance a pristine pool cache. Never merge local history into task branches.
   if test "$(git rev-parse HEAD)" != "$tip"; then
     if test "$(git symbolic-ref -q HEAD)" = "refs/heads/$ref" &&
        git merge-base --is-ancestor HEAD "$tip" &&
        changes=$(git status --porcelain --ignored --untracked-files=normal --ignore-submodules=none) &&
        test -z "$changes"; then
-      git merge --ff-only --no-autostash --no-overwrite-ignore "$tip"
+      git merge --ff-only --no-autostash --no-overwrite-ignore "$tip" >&2
     else
       echo "Leaving $base unchanged; task uses fetched origin/$ref" >&2
     fi
   fi
-  git worktree add --no-track -b "$branch" "$tree" "$tip"
+  git worktree add --no-track -b "$branch" "$tree" "$tip" >&2
+  git -C "$tree" rev-parse HEAD
   exit 0
 fi
 

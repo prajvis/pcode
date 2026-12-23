@@ -23,13 +23,20 @@ import (
 const poolUsage = `pcode pool register --workspace <alias> [--capacity <tasks>]
 pcode pool unregister --workspace <alias>
 pcode pool list
+pcode pool doctor [--json]
+pcode pool acquire --repo <slug>[:<alias>] [--repo <slug>[:<alias>] ...] [--wait 10m]
+pcode pool add <alias> --repo <slug>[:<alias>] [--repo <slug>[:<alias>] ...]
+pcode pool heartbeat <alias> [<alias> ...]
+pcode pool grant <alias> <child-conversation>
+pcode pool revoke <alias> <child-conversation>
+pcode pool release <alias> [<alias> ...] | --all [--clean node_modules,dist,build,coverage]
 pcode pool acquire --task <slug> --repo <slug> [--repo <slug> ...] [--token-file <path>] [--wait 10m]
 pcode pool add --task <slug> --repo <slug> [--repo <slug> ...] [--token-file <path> | --token <token>]
 pcode pool heartbeat --task <slug> [--token-file <path> | --token <token>]
 pcode pool recover --task <slug> [--confirm <fingerprint> --writers-stopped]
 pcode pool release --task <slug> [--clean node_modules,dist,build,coverage] [--token-file <path> | --token <token>]
 Lease commands use CONVERSATION_ID automatically. If absent, supply --conversation-id <id>.
-The environment wins over the flag. Keep the same ID and token to resume.
+The environment wins over the flag. Only legacy --task leases use tokens.
 Default capacity: 3 tasks per worker. Acquire queues FIFO; --wait 0 fails immediately.
 Acquire/add: repeat --base repo=branch to override remote HEAD per repo.
 Cleanup is opt-in for named ignored root directories only.
@@ -37,6 +44,7 @@ Use PCODE_POOL_TOKEN instead of --token to avoid process listings.
 Use pcode repo add to register trusted origins. Explicitly register home aliases.
 Use --token-file <private-path> on acquire to save a new token without printing it.
 Pass the same --token-file on add, heartbeat or release. Remove it after release.
+Managed leases use conversation ownership only. No token or token file.
 `
 
 var conversationID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:@/-]{0,255}$`)
@@ -47,6 +55,8 @@ type checkout struct {
 	Repo, Branch, Path string
 	Base               string `json:",omitempty"`
 	Origin             string `json:",omitempty"`
+	Alias              string `json:",omitempty"`
+	Pin                string `json:",omitempty"`
 }
 
 type lease struct {
@@ -57,6 +67,8 @@ type lease struct {
 	Alias, Workspace, ID, Repo, Task, Branch, Path, Phase string
 	Heartbeat                                             time.Time
 	TokenHash, Origin                                     string `json:",omitempty"`
+	Managed                                               bool   `json:",omitempty"`
+	Base                                                  string `json:",omitempty"`
 }
 type poolState struct {
 	Capacity map[string]int
@@ -65,6 +77,8 @@ type poolState struct {
 	Members  map[string]slot   // explicit opt-in pinned to Coder workspace ID
 	Active   map[string]lease  // task -> lease
 	Warm     map[string]string // workspace ID -> last released origin
+	Bindings map[string]managedBind
+	Refs     map[string]reference `json:",omitempty"`
 }
 
 var poolReadOnly = errors.New("read-only snapshot")
@@ -102,6 +116,9 @@ func poolTxn(path string, update func(*poolState) error) error {
 	}
 	if s.Cached == nil {
 		s.Cached = make(map[string]map[string]bool)
+	}
+	if s.Bindings == nil {
+		s.Bindings = make(map[string]managedBind)
 	}
 	if err = update(&s); err == poolReadOnly {
 		return nil
@@ -148,7 +165,7 @@ func (a *App) slots(ctx context.Context) ([]slot, error) {
 	slots := []slot{}
 	for _, r := range records {
 		member, ok := members[r.Alias]
-		if !ok || member.Workspace != r.Workspace || r.Repo != "/home/coder" {
+		if !ok || member.Workspace != r.Workspace || r.Repo != "/home/coder" || infraWorkspace(r.Workspace) {
 			continue
 		}
 		client, err := a.client()
@@ -170,6 +187,11 @@ func (a *App) slots(ctx context.Context) ([]slot, error) {
 }
 
 func (s *poolState) busy(w slot) bool {
+	for _, r := range s.Refs {
+		if r.Worker.ID == w.ID {
+			return true
+		}
+	}
 	for _, l := range s.Active {
 		if l.Alias == w.Alias || l.ID == w.ID || l.Workspace == w.Workspace {
 			return true
@@ -223,6 +245,12 @@ func (a *App) pool(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "--help" {
 		fmt.Fprint(a.out(), poolUsage)
 		return nil
+	}
+	if args[0] == "doctor" && (len(args) == 1 || len(args) == 2 && args[1] == "--json") {
+		return a.doctor(ctx)
+	}
+	if handled, err := a.poolManaged(ctx, args); handled {
+		return err
 	}
 	op := args[0]
 	if op == "register" || op == "unregister" {
@@ -364,6 +392,9 @@ func (a *App) pool(ctx context.Context, args []string) error {
 		}
 		for _, repo := range requested {
 			origin, ok := repos[repo]
+			if strings.Contains(origin, ":prajvis/infra/") {
+				return errors.New("use dedicated clusters alias")
+			}
 			if !ok {
 				return fmt.Errorf("unknown repo %q; use pcode repo add", repo)
 			}
@@ -374,6 +405,9 @@ func (a *App) pool(ctx context.Context, args []string) error {
 			l = s.Active[task]
 			if err := l.authorize(owner, token); err != nil {
 				return err
+			}
+			if l.Managed {
+				return errors.New("managed lease; use alias commands")
 			}
 			if !matches(slots, l) || !s.enrolled(slot{Alias: l.Alias, Workspace: l.Workspace, ID: l.ID}) {
 				return fmt.Errorf("workspace changed or unavailable")
@@ -452,6 +486,9 @@ func (a *App) updateLease(ctx context.Context, path, task, owner, token, op, cle
 		l = s.Active[task]
 		if err := l.authorize(owner, token); err != nil {
 			return err
+		}
+		if l.Managed {
+			return errors.New("managed lease; use alias commands")
 		}
 		if op == "release" {
 			l.Phase = "releasing"

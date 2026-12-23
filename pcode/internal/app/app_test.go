@@ -58,6 +58,9 @@ func (s *fakeSession) Run(ctx context.Context, command string, stdout, stderr io
 			return nil
 		}
 	}
+	if strings.Contains(command, "git worktree add --no-track") && strings.Contains(command, "pool "+execx.BashQuote("acquire")) {
+		fmt.Fprintln(stdout, strings.Repeat("a", 40))
+	}
 	errCh := make(chan error, 1)
 	go func() { errCh <- handler(command, stdout, stderr) }()
 	select {

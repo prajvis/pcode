@@ -79,6 +79,9 @@ func (a *App) membership(ctx context.Context, args []string) error {
 	if r.Repo != "/home/coder" {
 		return fmt.Errorf("pool alias must point to /home/coder")
 	}
+	if infraWorkspace(r.Workspace) {
+		return fmt.Errorf("dedicated infra workspace; use the existing alias")
+	}
 	client, err := a.client()
 	if err != nil {
 		return err
@@ -118,6 +121,14 @@ func (a *App) membership(ctx context.Context, args []string) error {
 			s.Capacity[id] = capacity
 		}
 		if create {
+			if s.aliasBound(r.Alias) {
+				return fmt.Errorf("alias occupied")
+			}
+			for _, ref := range s.Refs {
+				if ref.Alias == r.Alias {
+					return fmt.Errorf("reference occupied")
+				}
+			}
 			if err := a.Reg.Upsert(r); err != nil {
 				return err
 			}

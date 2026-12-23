@@ -52,9 +52,25 @@ func (a *App) Run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] == "pool" {
 		return a.pool(ctx, args[1:])
 	}
+	if len(args) == 3 && args[0] == "clone" {
+		_, err := a.external(ctx, args[2], args[1], false)
+		return err
+	}
+	if len(args) >= 2 && args[1] == "read" && args[0] != "remove" && args[0] != "add" {
+		return a.readSnapshot(ctx, args[0], args[2:])
+	}
 	req, err := parse.Parse(args)
 	if err != nil {
 		return err
+	}
+	if req.Alias != "" {
+		unlock, err := a.beginManagedUse(req.Alias)
+		if err != nil {
+			return err
+		}
+		if unlock != nil {
+			defer unlock()
+		}
 	}
 	switch req.Kind {
 	case parse.KindHelp:
@@ -70,9 +86,12 @@ func (a *App) Run(ctx context.Context, args []string) error {
 	case parse.KindList:
 		return a.list()
 	case parse.KindAdd:
-		return a.add(req)
+		return a.mutatePermanent(req.AddAlias, func() error { return a.add(req) })
 	case parse.KindRemove:
-		return a.remove(req)
+		if handled, err := a.external(ctx, req.AddAlias, "", true); handled {
+			return err
+		}
+		return a.mutatePermanent(req.AddAlias, func() error { return a.remove(req) })
 	case parse.KindCreateHelp:
 		fmt.Fprint(a.out(), CreateUsage())
 		return nil
@@ -108,8 +127,7 @@ func (a *App) Run(ctx context.Context, args []string) error {
 func Usage() string {
 	return `pcode — run shell commands and AI inside a registered Coder workspace.
 
-Work happens in the remote workspace, not the local sandbox. Look up the
-alias in the TSV registry, then exec or ai. Do not use c<alias>x, c<alias>ai,
+Work happens in the remote workspace, not the local sandbox. Use list for current aliases and pool acquire for development. Do not use c<alias>x, c<alias>ai,
 or raw coder ssh.
 
 USAGE
@@ -120,6 +138,9 @@ USAGE
   pcode remove <alias>
   pcode create --help
   pcode version
+  pcode <alias> read [--ref branch] <command>
+  pcode clone https://github.com/owner/repo <alias>
+  pcode pool acquire --repo repo[:alias] ...
   pcode <alias> exec <command>                 (stdin is forwarded)
   pcode <alias> put <local|-> <remote-path>
   pcode <alias> get <remote-path> <local|->
@@ -138,7 +159,7 @@ COMMANDS
             --workspace   Coder name or owner/name (e.g. my-app or owner/my-app)
             --repo        absolute repo path inside the workspace
             --ai-cli      cursor (default), codex, claude, or pi
-  remove    Drop a local alias. Does not delete the Coder workspace.
+  remove    Delete your reference clone or forget a standalone alias.
             Confirm with the user before running this. Also: pcode rm <alias>
   create    Create a Coder workspace from a template, then register the alias.
             Templates have many fields. Run pcode create --help and work with
@@ -231,12 +252,19 @@ func (a *App) list() error {
 	if err != nil {
 		return err
 	}
-	if len(records) == 0 {
+	managed, err := a.managedListRows()
+	if err != nil {
+		return err
+	}
+	if len(records) == 0 && len(managed) == 0 {
 		fmt.Fprintln(a.out(), "No registered workspaces.")
 		return nil
 	}
 	fmt.Fprintf(a.out(), "%-16s %-28s %-40s %s\n", "ALIAS", "WORKSPACE", "REPO", "AI")
 	for _, rec := range records {
+		fmt.Fprintf(a.out(), "%-16s %-28s %-40s %s\n", rec.Alias, rec.Workspace, rec.Repo, rec.AICLI)
+	}
+	for _, rec := range managed {
 		fmt.Fprintf(a.out(), "%-16s %-28s %-40s %s\n", rec.Alias, rec.Workspace, rec.Repo, rec.AICLI)
 	}
 	return nil
@@ -265,7 +293,7 @@ func (a *App) remove(req parse.Request) error {
 }
 
 func (a *App) exec(ctx context.Context, req parse.Request) error {
-	rec, err := a.Reg.Get(req.Alias)
+	rec, err := a.lookup(req.Alias)
 	if err != nil {
 		return err
 	}
@@ -279,7 +307,7 @@ func (a *App) exec(ctx context.Context, req parse.Request) error {
 }
 
 func (a *App) shell(ctx context.Context, req parse.Request) error {
-	rec, err := a.Reg.Get(req.Alias)
+	rec, err := a.lookup(req.Alias)
 	if err != nil {
 		return err
 	}
@@ -292,10 +320,11 @@ func (a *App) shell(ctx context.Context, req parse.Request) error {
 }
 
 func (a *App) listThreads(req parse.Request) error {
-	if _, err := a.Reg.Get(req.Alias); err != nil {
+	rec, err := a.lookup(req.Alias)
+	if err != nil {
 		return err
 	}
-	rows, err := a.Threads.List(req.Alias)
+	rows, err := a.Threads.List(rec.Alias)
 	if err != nil {
 		return err
 	}
@@ -304,7 +333,7 @@ func (a *App) listThreads(req parse.Request) error {
 }
 
 func (a *App) logs(ctx context.Context, req parse.Request) error {
-	rec, err := a.Reg.Get(req.Alias)
+	rec, err := a.lookup(req.Alias)
 	if err != nil {
 		return err
 	}
@@ -316,7 +345,7 @@ func (a *App) logs(ctx context.Context, req parse.Request) error {
 }
 
 func (a *App) verify(ctx context.Context, req parse.Request) error {
-	rec, err := a.Reg.Get(req.Alias)
+	rec, err := a.lookup(req.Alias)
 	if err != nil {
 		return err
 	}
@@ -337,7 +366,7 @@ func (a *App) verify(ctx context.Context, req parse.Request) error {
 }
 
 func (a *App) ai(ctx context.Context, req parse.Request) error {
-	rec, err := a.Reg.Get(req.Alias)
+	rec, err := a.lookup(req.Alias)
 	if err != nil {
 		return err
 	}
@@ -694,7 +723,7 @@ func (a *App) runPlain(ctx context.Context, sess remote.Session, alias, title, i
 }
 
 func (a *App) stop(ctx context.Context, req parse.Request) error {
-	rec, err := a.Reg.Get(req.Alias)
+	rec, err := a.lookup(req.Alias)
 	if err != nil {
 		return err
 	}

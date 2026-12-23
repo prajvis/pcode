@@ -190,11 +190,13 @@ func (a *App) create(ctx context.Context, req parse.Request) error {
 	}); err != nil {
 		return err
 	}
-	if err := a.Reg.Upsert(registry.Record{
-		Alias:     req.AddAlias,
-		Workspace: req.Workspace,
-		Repo:      repo,
-		AICLI:     req.AICLI,
+	if err := a.mutatePermanent(req.AddAlias, func() error {
+		return a.Reg.Upsert(registry.Record{
+			Alias:     req.AddAlias,
+			Workspace: req.Workspace,
+			Repo:      repo,
+			AICLI:     req.AICLI,
+		})
 	}); err != nil {
 		return err
 	}
