@@ -5,12 +5,29 @@ package app
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"syscall"
 	"time"
 )
+
+func poolWaitFlag(fs *flag.FlagSet, wait *time.Duration) {
+	*wait = 30 * time.Second
+	fs.Func("wait", "seconds or duration", func(raw string) error {
+		if _, err := strconv.ParseUint(raw, 10, 64); err == nil {
+			raw += "s"
+		}
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 0 {
+			return errors.New("invalid wait")
+		}
+		*wait = d
+		return nil
+	})
+}
 
 var errFull = errors.New("no available pool capacity")
 
@@ -208,7 +225,7 @@ func (a *App) admit(ctx context.Context, path, task string, slots []slot, wait t
 			select {
 			case <-ctx.Done():
 				return fmt.Errorf("waiting for pool capacity: %w", ctx.Err())
-			case <-time.After(2 * time.Second):
+			case <-time.After(500 * time.Millisecond):
 			}
 			ready := false
 			if err = poolTxn(path, func(s *poolState) error {

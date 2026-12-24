@@ -24,20 +24,22 @@ const poolUsage = `pcode pool register --workspace <alias> [--capacity <tasks>]
 pcode pool unregister --workspace <alias>
 pcode pool list
 pcode pool doctor [--json]
-pcode pool acquire --repo <slug>[:<alias>] [--repo <slug>[:<alias>] ...] [--wait 10m]
+pcode pool acquire --repo <slug>[:<alias>] [--repo <slug>[:<alias>] ...] [--wait 30s]
 pcode pool add <alias> --repo <slug>[:<alias>] [--repo <slug>[:<alias>] ...]
 pcode pool heartbeat <alias> [<alias> ...]
 pcode pool grant <alias> <child-conversation>
 pcode pool revoke <alias> <child-conversation>
 pcode pool release <alias> [<alias> ...] | --all [--clean node_modules,dist,build,coverage]
-pcode pool acquire --task <slug> --repo <slug> [--repo <slug> ...] [--token-file <path>] [--wait 10m]
+pcode pool acquire --task <slug> --repo <slug> [--repo <slug> ...] [--token-file <path>] [--wait 30s]
 pcode pool add --task <slug> --repo <slug> [--repo <slug> ...] [--token-file <path> | --token <token>]
 pcode pool heartbeat --task <slug> [--token-file <path> | --token <token>]
-pcode pool recover --task <slug> [--confirm <fingerprint> --writers-stopped]
+pcode pool recover --task <slug> [--writers-stopped [--confirm <fingerprint>]]
+After safe recovery fails, only with explicit user approval: add --force --owner-approved --confirm <fingerprint> to detach without deleting files.
+Preview without flags. No cooldown or user approval for safe recovery by the owning conversation.
 pcode pool release --task <slug> [--clean node_modules,dist,build,coverage] [--token-file <path> | --token <token>]
 Lease commands use CONVERSATION_ID automatically. If absent, supply --conversation-id <id>.
 The environment wins over the flag. Only legacy --task leases use tokens.
-Default capacity: 3 tasks per worker. Acquire queues FIFO; --wait 0 fails immediately.
+Default capacity: 3 tasks per worker. Acquire queues FIFO for 30s by default; integers are seconds; --wait 0 fails immediately.
 Acquire/add: repeat --base repo=branch to override remote HEAD per repo.
 Cleanup is opt-in for named ignored root directories only.
 Use PCODE_POOL_TOKEN instead of --token to avoid process listings.
@@ -63,6 +65,8 @@ type lease struct {
 	ConversationID                                        string `json:",omitempty"`
 	clean                                                 string
 	recovering                                            bool
+	Pending                                               []string   `json:",omitempty"` // branches changed by an interrupted add or partial release
+	FailedRecovery                                        string     `json:",omitempty"`
 	Worktrees                                             []checkout `json:",omitempty"`
 	Alias, Workspace, ID, Repo, Task, Branch, Path, Phase string
 	Heartbeat                                             time.Time
@@ -260,7 +264,7 @@ func (a *App) pool(ctx context.Context, args []string) error {
 	var requested []string
 	var wait time.Duration
 	var clean, confirm string
-	var stopped bool
+	var stopped, force, approved bool
 	bases := map[string]string{}
 	fs := flag.NewFlagSet("pool", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -268,10 +272,12 @@ func (a *App) pool(ctx context.Context, args []string) error {
 	case "list":
 	case "recover":
 		fs.StringVar(&confirm, "confirm", "", "")
+		fs.BoolVar(&force, "force", false, "")
+		fs.BoolVar(&approved, "owner-approved", false, "")
 		fs.BoolVar(&stopped, "writers-stopped", false, "")
 	case "acquire", "add":
 		if op == "acquire" {
-			fs.DurationVar(&wait, "wait", 10*time.Minute, "")
+			poolWaitFlag(fs, &wait)
 		}
 		fs.Func("base", "", func(v string) error {
 			k, b, ok := strings.Cut(v, "=")
@@ -334,7 +340,7 @@ func (a *App) pool(ctx context.Context, args []string) error {
 		}
 	}
 	if op == "recover" {
-		return a.recoverLease(ctx, path, task, owner, confirm, stopped)
+		return a.recoverLease(ctx, path, task, owner, confirm, stopped, force, approved)
 	}
 	if tokenFile != "" && op != "acquire" {
 		b, err := os.ReadFile(tokenFile)
@@ -416,6 +422,7 @@ func (a *App) pool(ctx context.Context, args []string) error {
 			if e != nil {
 				return e
 			}
+			l.Pending = branches(extra)
 			l.Phase = "preparing"
 			l.Heartbeat = time.Now().UTC()
 			s.Active[task] = l
@@ -450,12 +457,13 @@ func (a *App) pool(ctx context.Context, args []string) error {
 	setup := l
 	setup.Worktrees = extra
 	if err = a.poolGit(ctx, setup, false); err != nil {
-		return fmt.Errorf("%s reserved in preparing state; use pcode pool recover --task %s to inspect: %w", l.Alias, task, err)
+		return fmt.Errorf("%s reserved in preparing state; use pcode pool recover --task %s to preview, then retry recovery with --writers-stopped: %w", l.Alias, task, err)
 	}
 	if err = poolTxn(path, func(s *poolState) error {
 		if s.Active[task].ConversationID != owner || s.Active[task].TokenHash != l.TokenHash || s.Active[task].Phase != "preparing" {
 			return fmt.Errorf("reservation changed")
 		}
+		l.Pending = nil
 		l.Phase = "active"
 		if s.Cached[l.ID] == nil {
 			s.Cached[l.ID] = map[string]bool{}

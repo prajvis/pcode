@@ -178,7 +178,7 @@ func (a *App) poolManaged(ctx context.Context, args []string) (bool, error) {
 
 func parseManagedFlags(args []string, needWait bool) (requested []string, bases map[string]string, wait time.Duration, ownerFlag, clean string, all bool, rest []string, err error) {
 	bases = map[string]string{}
-	wait = 10 * time.Minute
+	wait = 0
 	fs := flag.NewFlagSet("pool", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.Func("repo", "", func(value string) error { requested = append(requested, value); return nil })
@@ -191,7 +191,7 @@ func parseManagedFlags(args []string, needWait bool) (requested []string, bases 
 		return nil
 	})
 	if needWait {
-		fs.DurationVar(&wait, "wait", 10*time.Minute, "")
+		poolWaitFlag(fs, &wait)
 	}
 	fs.StringVar(&ownerFlag, "conversation-id", "", "")
 	fs.StringVar(&clean, "clean", "", "")
@@ -345,6 +345,10 @@ func (a *App) managedAcquire(ctx context.Context, args []string, adding bool, at
 				}
 			}
 			if _, ok := s.lookupBind(owner, spec.Alias); ok || s.Refs[bindKey(owner, spec.Alias)].Key != "" {
+				b, _ := s.lookupBind(owner, spec.Alias)
+				if l := s.Active[b.Task]; l.ownedManaged(owner) && l.Phase != "active" {
+					return fmt.Errorf("alias %s %s: preview with pcode pool recover --task %s", spec.Alias, l.Phase, l.Task)
+				}
 				return fmt.Errorf("alias already leased: %s", spec.Alias)
 			}
 		}
@@ -377,6 +381,7 @@ func (a *App) managedAcquire(ctx context.Context, args []string, adding bool, at
 			}
 			l = cur
 			l.Worktrees = append(cur.Worktrees, extra...)
+			l.Pending = branches(extra)
 			l.Phase = "preparing"
 			l.Heartbeat = time.Now().UTC()
 			s.Active[task] = l
@@ -412,12 +417,13 @@ func (a *App) managedAcquire(ctx context.Context, args []string, adding bool, at
 	setup.Worktrees = extra
 	pins, err := a.poolGitPins(ctx, setup, false)
 	if err != nil {
-		return fmt.Errorf("%s reserved in preparing state; use pcode pool recover --task %s to inspect: %w", l.Alias, task, err)
+		return fmt.Errorf("%s reserved in preparing state; use pcode pool recover --task %s to preview, then retry recovery with --writers-stopped: %w", l.Alias, task, err)
 	}
 	if err = poolTxn(path, func(s *poolState) error {
 		if !s.Active[task].ownedManaged(owner) || s.Active[task].Phase != "preparing" {
 			return fmt.Errorf("reservation changed")
 		}
+		l.Pending = nil
 		l.Phase = "active"
 		l.Heartbeat = time.Now().UTC()
 		for _, tree := range extra {
@@ -591,11 +597,12 @@ func (a *App) releaseManagedAlias(ctx context.Context, path, owner, alias, clean
 			}
 		}
 		if cur.Phase != "active" {
-			return errors.New("inactive lease")
+			return fmt.Errorf("lease %s: preview with pcode pool recover --task %s", cur.Phase, cur.Task)
 		}
 		if !found {
 			return fmt.Errorf("unknown managed alias %s", alias)
 		}
+		cur.Pending = []string{tree.Branch}
 		cur.Phase = "releasing"
 		cur.Heartbeat = time.Now().UTC()
 		s.Active[bind.Task] = cur
@@ -614,6 +621,7 @@ func (a *App) releaseManagedAlias(ctx context.Context, path, owner, alias, clean
 		if !current.ownedManaged(owner) {
 			return fmt.Errorf("reservation changed")
 		}
+		current.Pending = nil
 		if cleanupErr != nil {
 			current.Phase = "active"
 			s.Active[bind.Task] = current
