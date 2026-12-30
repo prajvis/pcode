@@ -14,7 +14,7 @@ import (
 )
 
 // version is set by -ldflags "-X main.version=..." at release time.
-var version = "0.3.1"
+var version = "0.3.2"
 
 func main() {
 	cfg := config.Load()

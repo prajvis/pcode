@@ -73,6 +73,21 @@ func (s *fakeSession) Run(ctx context.Context, command string, stdout, stderr io
 }
 
 func (s *fakeSession) RunWithStdin(ctx context.Context, command string, stdin io.Reader, stdout, stderr io.Writer) error {
+	// pcode exec frames prelude and command on stdin; hand the handler the
+	// command line they add up to and record only the caller's stdin.
+	if command == execx.StdinScript {
+		data, _ := io.ReadAll(stdin)
+		parts := strings.SplitN(string(data), "\x00", 3)
+		if len(parts) != 3 {
+			return fmt.Errorf("bad exec framing %q", data)
+		}
+		if parts[2] != "" {
+			s.mu.Lock()
+			s.Stdins = append(s.Stdins, parts[2])
+			s.mu.Unlock()
+		}
+		return s.Run(ctx, parts[0]+" && "+parts[1], stdout, stderr)
+	}
 	// ai runs keep stdin open as a liveness pipe; everything else sends a
 	// finite body, which the fake records.
 	if stdin != nil && !strings.Contains(command, "setsid") {

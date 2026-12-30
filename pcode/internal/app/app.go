@@ -302,8 +302,11 @@ func (a *App) exec(ctx context.Context, req parse.Request) error {
 		return err
 	}
 	defer sess.Close()
-	cmd := "cd " + execx.BashQuote(rec.Repo) + " && " + req.Command
-	return sess.RunWithStdin(ctx, cmd, a.in(), a.out(), a.err())
+	input, err := execx.StdinScriptInput("cd "+execx.BashQuote(rec.Repo), req.Command, a.in())
+	if err != nil {
+		return err
+	}
+	return execExitError(sess.RunWithStdin(ctx, execx.StdinScript, input, a.out(), a.err()))
 }
 
 func (a *App) shell(ctx context.Context, req parse.Request) error {

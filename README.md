@@ -51,7 +51,7 @@ gVisor forks, `go install ...@latest` is not supported.
 
 ## Shared workspace pool
 
-Start with `pcode list`, `pcode pool list`, `pcode repo list`. Trust those registries, not an old workspace name. Check `pcode version`. If missing, only after installation approval use `pcode-install --release 0.3.1` once that release exists. The installer verifies the archive checksum. Never upgrade a live pool one writer at a time: 0.2 clients can discard new state fields.
+Start with `pcode list`, `pcode pool list`, `pcode repo list`. Trust those registries, not an old workspace name. Check `pcode version`. If missing, only after installation approval use `pcode-install --release 0.3.2` once that release exists. The installer verifies the archive checksum. Never upgrade a live pool one writer at a time: 0.2 clients can discard new state fields.
 
 For inspection only, `pcode console read 'ls; grep -R pattern src'` uses a running worker without a development slot. An exact managed alias exports its current files including uncommitted changes. A repo name or `--ref main` fetches a snapshot. Commands run in Alpine sh with no network, Git metadata or host mounts, not in a development shell. Docker is required. For a public GitHub reference:
 
